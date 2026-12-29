@@ -183,6 +183,10 @@ final class AppStore: ObservableObject {
         entries = found.values.sorted {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
+        // Force rows to re-read icons from disk cache: v1.0 could download
+        // hundreds of icons yet keep showing placeholders because its only
+        // refresh happened after the whole serial run finished.
+        iconVersion += 1
         routeResults = results
         diagnosticLog = log
         log.append("合计识别 \(entries.count) 个应用")

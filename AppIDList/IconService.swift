@@ -284,11 +284,17 @@ final class IconService {
     }
 
     private func lookupRegions() -> [String] {
+        // Locale region first, then CN, then US. CN is mandatory: many
+        // Chinese apps exist only in the CN store (verified on device:
+        // com.cn.sinocare.healthy is found with country=CN, not US), and
+        // the device locale region is not always CN.
         var regions: [String] = []
         if let region = Locale.current.region?.identifier, !region.isEmpty {
             regions.append(region)
         }
-        if !regions.contains("US") { regions.append("US") }
+        for fallback in ["CN", "US"] where !regions.contains(fallback) {
+            regions.append(fallback)
+        }
         return regions
     }
 

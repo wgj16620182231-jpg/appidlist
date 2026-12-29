@@ -447,7 +447,7 @@ struct DiagnosticsView: View {
 
                 if store.entries.count <= 1 {
                     Section("没识别到怎么办") {
-                        Text("1. 签名安装时不要改 Bundle ID（保持 com.wgj.appidlist），或在签名工具里开启「匹配描述文件标识」类选项，改了可能导致枚举失效。")
+                        Text("1. 签名安装时不要改 Bundle ID 本身（保持 com.wgj.appidlist）。签名工具生成的随机标识通常仍可枚举；枚举失败时再尝试开启「匹配描述文件标识」重新签名。")
                         Text("2. 重启手机后再打开本应用试一次。")
                         Text("3. 仍不行的话，把下面诊断文本复制发给开发者，并注明你的 iOS 具体版本和签名工具。")
                         Text("4. 临时办法：在「应用」页导入 IPA，可手动添加应用并提取图标。")
@@ -528,7 +528,7 @@ struct AboutView: View {
                 }
                 Section("安装方式") {
                     Text("这是普通签名版应用，不是越狱插件：用你自己的证书签名未签名 IPA 后，在非越狱 iOS 27 设备上安装使用，不需要 TrollStore、不用 root 权限。")
-                    Text("签名时请不要修改 Bundle ID，或开启签名工具里「匹配描述文件标识」类选项，否则枚举可能失效。")
+                    Text("签名时请不要修改 Bundle ID 本身（保持 com.wgj.appidlist）。签名工具生成的随机标识实测通常仍可枚举；只有枚举失败时再尝试开启「匹配描述文件标识」重新签名。")
                         .foregroundStyle(.secondary)
                 }
                 Section("联网图标") {

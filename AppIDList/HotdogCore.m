@@ -1263,9 +1263,9 @@ static NSString *ail_hd_identity_check(void)
     if (!seen.length)
         return @"系统服务无法识别本应用的签名（没有 application-identifier 也没有签名标识）。请换签名工具重新签名，Bundle ID 保持 com.wgj.appidlist。";
     if (installed.length && ![seen isEqualToString:installed] && AILSiriIDLooksLikeSignulous(seen))
-        return [NSString stringWithFormat:@"签名标识与安装的 Bundle ID 不一致（签名为 %@，安装为 %@）。请在签名工具里开启「匹配描述文件标识」后重新签名安装。", seen, installed];
+        return [NSString stringWithFormat:@"签名标识与安装的 Bundle ID 不一致（签名为 %@，安装为 %@）。实测这种情况通常仍可枚举；若枚举失败，再在签名工具里开启「匹配描述文件标识」重新签名。", seen, installed];
     if (installed.length && ![seen isEqualToString:installed])
-        return [NSString stringWithFormat:@"签名里的 application-identifier 与安装的 Bundle ID 不一致（签名为 %@，安装为 %@）。签名时不要改 Bundle ID，或开启「匹配描述文件标识」后重新签名。", seen, installed];
+        return [NSString stringWithFormat:@"签名里的 application-identifier 与安装的 Bundle ID 不一致（签名为 %@，安装为 %@）。签名工具生成的随机标识实测通常仍可枚举，不必惊慌；若枚举失败，再开启「匹配描述文件标识」重新签名。", seen, installed];
     // iOS 16 and 17 need the entitlement (iPadOS 17.7.11 cut off an install
     // without one and answered the .tipa); iOS 27.0.1 falls back to the
     // signing identifier; 18 and 26 are untested, and TrollStore Lite runs
