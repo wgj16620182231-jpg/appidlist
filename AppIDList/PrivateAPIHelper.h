@@ -22,6 +22,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Per-app lookup may work even when full enumeration is refused.
 + (nullable NSString *)localizedNameForBundleID:(NSString *)bundleID;
 
+/// Why the most recent localizedName lookup failed (nil if it succeeded or
+/// was never called). For the diagnostics page: on iOS 27 this route is
+/// expected to be refused, and the log should say so explicitly.
++ (nullable NSString *)lastLocalizedNameDiagnostic;
+
 @end
 
 NS_ASSUME_NONNULL_END

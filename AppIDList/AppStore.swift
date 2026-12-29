@@ -11,6 +11,11 @@ final class AppStore: ObservableObject {
     @Published var toast: String?
     @Published var iconVersion = 0
     @Published var lastExportMessage: String?
+    /// Live App Store lookup progress for the list banner.
+    @Published var isFetchingIcons = false
+    @Published var lookupDone = 0
+    @Published var lookupTotal = 0
+    @Published var lookupDiagnostics = IconService.shared.diagnostics
 
     /// User consent for sending bundle IDs to Apple's lookup endpoint.
     @Published var lookupConsent: Bool {
@@ -93,12 +98,22 @@ final class AppStore: ObservableObject {
         let lsLines = (lsLog as? [String]) ?? []
         log.append(contentsOf: lsLines.map { "[LaunchServices API] \($0)" })
         var lsAdded = 0
+        var lsNamesMerged = 0
         for dict in lsApps {
-            if let entry = Self.entry(from: dict, source: "LSApplicationWorkspace 反射"),
-               found[entry.bundleID] == nil {
+            guard let entry = Self.entry(from: dict, source: "LSApplicationWorkspace 反射") else { continue }
+            if found[entry.bundleID] == nil {
                 found[entry.bundleID] = entry
                 lsAdded += 1
+            } else if var existing = found[entry.bundleID],
+                      Self.isPoorName(existing), !Self.isPoorName(entry) {
+                // hotd0g found the app but not its name; take the LS name.
+                existing.name = entry.name
+                found[entry.bundleID] = existing
+                lsNamesMerged += 1
             }
+        }
+        if lsNamesMerged > 0 {
+            log.append("通过 LSApplicationWorkspace 补全 \(lsNamesMerged) 个应用名称")
         }
         results.append(RouteResult(
             route: "LSApplicationWorkspace 私有 API 反射",
@@ -130,20 +145,39 @@ final class AppStore: ObservableObject {
                                     enumSource: "本应用")
         }
 
+        // Name-source accounting for diagnostics: how many names each local
+        // route actually supplied (v1.0 device test: all names fell back to
+        // bundle IDs, so record this explicitly instead of staying silent).
+        let localNamed = found.values.filter { !Self.isPoorName($0) }.count
+        log.append("本地路线拿到真实名称 \(localNamed)/\(found.count) 个（其余暂用 Bundle ID）")
+
         // Repair poor names via per-app LSApplicationProxy lookup when allowed.
         var nameRepaired = 0
-        for (bundleID, var entry) in found {
-            let tail = bundleID.split(separator: ".").last.map(String.init)
-            if entry.name == bundleID || entry.name == tail,
-               let localized = PrivateAPIHelper.localizedName(forBundleID: bundleID),
-               !localized.isEmpty {
+        var proxyAttempted = 0
+        for (bundleID, var entry) in found where Self.isPoorName(entry) {
+            proxyAttempted += 1
+            if let localized = PrivateAPIHelper.localizedName(forBundleID: bundleID),
+               !localized.isEmpty, localized != bundleID {
                 entry.name = localized
                 found[bundleID] = entry
                 nameRepaired += 1
             }
         }
-        if nameRepaired > 0 {
-            log.append("通过 LSApplicationProxy 补全 \(nameRepaired) 个应用名称")
+        log.append("LSApplicationProxy 名称补全: 尝试 \(proxyAttempted) 个，成功 \(nameRepaired) 个"
+                   + (PrivateAPIHelper.lastLocalizedNameDiagnostic().map { "（\($0)）" } ?? ""))
+
+        // Names cached from earlier App Store lookups apply immediately,
+        // no network needed on relaunch.
+        var cachedApplied = 0
+        for (bundleID, var entry) in found where Self.isPoorName(entry) {
+            if let cached = IconService.shared.lookupNames[bundleID] {
+                entry.name = cached
+                found[bundleID] = entry
+                cachedApplied += 1
+            }
+        }
+        if cachedApplied > 0 {
+            log.append("应用缓存的 App Store 名称 \(cachedApplied) 个")
         }
 
         entries = found.values.sorted {
@@ -157,6 +191,7 @@ final class AppStore: ObservableObject {
         if entries.count <= 1 {
             showToast("没能枚举到已安装应用，请看「诊断」页")
         }
+        isLoading = false
 
         if lookupConsent {
             await fetchMissingIcons()
@@ -181,30 +216,115 @@ final class AppStore: ObservableObject {
 
     // MARK: - Icons
 
-    func fetchMissingIcons() async {
-        // Also look up entries whose name is just the bundle ID tail, so the
-        // store's localized trackName can repair the display name.
+    /// A name that carries no information: the bundle ID itself or its tail.
+    static func isPoorName(_ entry: AppEntry) -> Bool {
+        entry.name.isEmpty || entry.name == entry.bundleID
+            || entry.name == entry.bundleID.split(separator: ".").last.map(String.init)
+    }
+
+    /// Look up missing names/icons on the App Store, applying each batch as
+    /// it returns. `manual` (user tapped 重新拉取) always reports a summary.
+    func fetchMissingIcons(manual: Bool = false) async {
+        guard lookupConsent else {
+            if manual { showToast("先开启联网拉图标（「关于」页或列表上方横幅）") }
+            return
+        }
+        guard !isFetchingIcons else {
+            if manual { showToast("正在补全名称和图标，请稍等") }
+            return
+        }
+        // Apple system apps are not on the store lookup; asking for them
+        // only slows the run down (their names come from the built-in table).
+        var skippedSystem = 0
+        var seen: Set<String> = []
         let missing = entries.filter { entry in
-            !IconService.shared.hasRealIcon(for: entry)
-                || entry.name == entry.bundleID
-                || entry.name == entry.bundleID.split(separator: ".").last.map(String.init)
+            guard !seen.contains(entry.bundleID) else { return false }
+            seen.insert(entry.bundleID)
+            guard Self.isPoorName(entry) || !IconService.shared.hasRealIcon(for: entry)
+            else { return false }
+            if entry.bundleID.hasPrefix("com.apple.") {
+                skippedSystem += 1
+                return false
+            }
+            return true
         }.map(\.bundleID)
-        guard !missing.isEmpty else { return }
-        let fetched = await IconService.shared.fetchAppStoreIcons(bundleIDs: missing)
-        var renamed = false
-        for index in entries.indices {
-            if let storeName = IconService.shared.lookupNames[entries[index].bundleID],
-               entries[index].name == entries[index].bundleID
-                || entries[index].name == entries[index].bundleID.split(separator: ".").last.map(String.init) {
-                entries[index].name = storeName
-                renamed = true
+        guard !missing.isEmpty else {
+            if manual { showToast("名称和图标都已补全") }
+            return
+        }
+
+        isFetchingIcons = true
+        lookupDone = 0
+        lookupTotal = missing.count
+        defer {
+            isFetchingIcons = false
+            lookupDone = 0
+            lookupTotal = 0
+        }
+
+        let result = await IconService.shared.fetchAppStoreIcons(bundleIDs: missing) { [weak self] update in
+            guard let self else { return }
+            self.lookupDone = update.done
+            self.lookupTotal = update.total
+            var diag = update.diagnostics
+            diag.skippedSystem = skippedSystem
+            self.lookupDiagnostics = diag
+            if !update.names.isEmpty {
+                for index in self.entries.indices where Self.isPoorName(self.entries[index]) {
+                    if let name = update.names[self.entries[index].bundleID] {
+                        self.entries[index].name = name
+                    }
+                }
+            }
+            if !update.names.isEmpty || !update.iconIDs.isEmpty {
+                self.iconVersion += 1
             }
         }
-        if renamed {
-            entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+
+        entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        iconVersion += 1
+        let notFound = missing.count - Set(result.names.keys).union(result.icons).count
+        diagnosticLog.append("[联网补全] 名称 \(result.names.count) 个、图标 \(result.icons.count) 个、"
+                             + "没查到 \(notFound) 个（跳过系统应用 \(skippedSystem) 个）")
+        if manual || !result.names.isEmpty || !result.icons.isEmpty {
+            showToast("补全完成：名称 \(result.names.count) 个、图标 \(result.icons.count) 个"
+                      + (notFound > 0 ? "，\(notFound) 个没查到（签名/下架应用正常）" : ""))
         }
-        if !fetched.isEmpty || renamed {
-            iconVersion += 1
+    }
+
+    /// Retry lookup for a single app (detail page).
+    func refetchIcon(for entry: AppEntry) async {
+        guard lookupConsent else {
+            showToast("先开启联网拉图标（「关于」页）")
+            return
+        }
+        guard !isFetchingIcons else {
+            showToast("正在批量补全，请稍等")
+            return
+        }
+        isFetchingIcons = true
+        lookupDone = 0
+        lookupTotal = 1
+        defer {
+            isFetchingIcons = false
+            lookupDone = 0
+            lookupTotal = 0
+        }
+        let result = await IconService.shared.fetchAppStoreIcons(bundleIDs: [entry.bundleID]) { [weak self] update in
+            guard let self else { return }
+            self.lookupDiagnostics = update.diagnostics
+            if let name = update.names[entry.bundleID],
+               let index = self.entries.firstIndex(where: { $0.bundleID == entry.bundleID }),
+               Self.isPoorName(self.entries[index]) {
+                self.entries[index].name = name
+            }
+            self.iconVersion += 1
+        }
+        iconVersion += 1
+        if result.names[entry.bundleID] != nil || result.icons.contains(entry.bundleID) {
+            showToast("已补全 \(result.names[entry.bundleID] ?? entry.name)")
+        } else {
+            showToast("App Store 查不到这个应用（签名安装/已下架），可导入它的 IPA 提取图标")
         }
     }
 
@@ -364,6 +484,20 @@ final class AppStore: ObservableObject {
         let stats = iconStats()
         lines.append("图标: 真实 \(stats.real) 个，占位 \(stats.placeholder) 个")
         lines.append("联网拉图标: \(lookupConsent ? "已允许" : "未允许")")
+        let diag = lookupDiagnostics
+        if let date = diag.lastDate {
+            lines.append("最近联网补全: \(date.formatted(date: .numeric, time: .standard))，地区 \(diag.regions.joined(separator: "/"))，请求 \(diag.batches) 批")
+            lines.append("补全结果: 名称 \(diag.nameSuccess) 个、图标 \(diag.iconSuccess) 个、没查到 \(diag.notFound) 个、跳过系统应用 \(diag.skippedSystem) 个")
+            if let status = diag.lastHTTPStatus {
+                lines.append("lookup HTTP 状态: \(status)")
+            }
+            if let error = diag.lastError {
+                lines.append("lookup 错误: \(error)")
+            }
+        } else {
+            lines.append("最近联网补全: 还没运行过")
+        }
+        lines.append("缓存的 App Store 名称: \(IconService.shared.lookupNames.count) 个")
         lines.append("")
         lines.append("枚举路线:")
         for result in routeResults {

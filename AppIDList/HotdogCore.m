@@ -2214,12 +2214,21 @@ static BOOL ail_parse_ls_store(NSData *data, NSDictionary **containersOut, NSDic
                 if (!known) containers[clean] = bid;
                 else if (![known isEqual:bid]) containers[clean] = NSNull.null;
             }
-            if (appRecord && !names[bid]) {
+            if (appRecord) {
                 NSString *display = (r[i + 2] & 3) ? nil : strings[@(r[i + 2] >> 2)];
                 NSString *name = (r[i + 1] & 3) ? nil : strings[@(r[i + 1] >> 2)];
-                NSString *chosen = display.length ? display : name;
-                if (chosen.length && ![chosen hasPrefix:@"/"] && ![chosen containsString:@".app/"])
-                    names[bid] = chosen;
+                // A poor value (the bundle ID itself, a path) must not claim
+                // the slot: another record for the same id may carry the
+                // real display name. Prefer display, fall back to name.
+                NSString *chosen = nil;
+                for (NSString *candidate in @[display ?: @"", name ?: @""]) {
+                    if (candidate.length && ![candidate isEqualToString:bid] &&
+                        ![candidate hasPrefix:@"/"] && ![candidate containsString:@".app/"]) {
+                        chosen = candidate;
+                        break;
+                    }
+                }
+                if (chosen && !names[bid]) names[bid] = chosen;
             }
         }
         for (NSString *path in containers.allKeys)
@@ -2233,6 +2242,16 @@ static BOOL ail_parse_ls_store(NSData *data, NSDictionary **containersOut, NSDic
     }
     ail_log(@"lsstore: layout %s mapped %lu containers, %lu names",
             bestLabel, (unsigned long)bestContainers.count, (unsigned long)bestNames.count);
+    // Sample a few resolved names so the diagnostics page proves whether
+    // the name fields of the chosen layout are actually being read.
+    NSMutableArray<NSString *> *samples = [NSMutableArray new];
+    for (NSString *bid in bestNames) {
+        if (samples.count >= 3) break;
+        [samples addObject:[NSString stringWithFormat:@"%@ = %@", bid, bestNames[bid]]];
+    }
+    if (samples.count) {
+        ail_log(@"lsstore: name samples: %@", [samples componentsJoinedByString:@", "]);
+    }
     if (bestContainers.count < 5) return NO;
     if (containersOut) *containersOut = bestContainers;
     if (namesOut) *namesOut = bestNames;
@@ -2374,7 +2393,7 @@ static NSString *ail_bundle_id_from_xattr(NSString *containerPath)
     [log addObject:[NSString stringWithFormat:@"LaunchServices 数据库映射 %lu 个容器、%lu 个名称",
                     (unsigned long)lsContainers.count, (unsigned long)lsNames.count]];
 
-    NSUInteger noMetadata = 0, fromStore = 0, fromXattr = 0, fromPlist = 0;
+    NSUInteger noMetadata = 0, fromStore = 0, fromXattr = 0, fromPlist = 0, fromStoreNames = 0;
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSString *child in children) {
         @autoreleasepool {
@@ -2411,15 +2430,16 @@ static NSString *ail_bundle_id_from_xattr(NSString *containerPath)
             NSMutableDictionary *entry = [NSMutableDictionary dictionary];
             entry[@"bundleID"] = bundleID;
             entry[@"name"] = lsNames[bundleID] ?: bundleID;
+            if (lsNames[bundleID]) fromStoreNames++;
             entry[@"category"] = [bundleID hasPrefix:@"com.apple."] ? @"system" : @"user";
             [results addObject:entry];
         }
     }
     ail_hd_release(handle);
-    [log addObject:[NSString stringWithFormat:@"识别 %lu 个应用（数据库 %lu、xattr %lu、元数据 %lu），%lu 个容器无标识",
+    [log addObject:[NSString stringWithFormat:@"识别 %lu 个应用（数据库 %lu、xattr %lu、元数据 %lu），%lu 个容器无标识，数据库给出名称 %lu 个",
                     (unsigned long)results.count, (unsigned long)fromStore,
                     (unsigned long)fromXattr, (unsigned long)fromPlist,
-                    (unsigned long)noMetadata]];
+                    (unsigned long)noMetadata, (unsigned long)fromStoreNames]];
 #else
     [log addObject:@"模拟器不支持 hotd0g 枚举"];
 #endif

@@ -109,20 +109,46 @@ static NSString *AILString(id target, NSArray<NSString *> *selectorNames) {
     return image;
 }
 
+static NSString *gAILLastNameDiagnostic = nil;
+
++ (NSString *)lastLocalizedNameDiagnostic {
+    return gAILLastNameDiagnostic;
+}
+
 + (NSString *)localizedNameForBundleID:(NSString *)bundleID {
     Class proxyClass = NSClassFromString(@"LSApplicationProxy");
-    if (!proxyClass) return nil;
+    if (!proxyClass) {
+        gAILLastNameDiagnostic = @"LSApplicationProxy 类不存在";
+        return nil;
+    }
     id proxy = nil;
     @try {
         SEL sel = NSSelectorFromString(@"applicationProxyForIdentifier:");
-        if (![proxyClass respondsToSelector:sel]) return nil;
+        if (![proxyClass respondsToSelector:sel]) {
+            gAILLastNameDiagnostic = @"applicationProxyForIdentifier: 不可用";
+            return nil;
+        }
         id (*msgSend)(id, SEL, NSString *) = (id (*)(id, SEL, NSString *))objc_msgSend;
         proxy = msgSend(proxyClass, sel, bundleID);
-    } @catch (__unused NSException *e) {
+    } @catch (NSException *e) {
+        gAILLastNameDiagnostic = [NSString stringWithFormat:@"applicationProxyForIdentifier: 异常 %@ %@",
+                                  e.name, e.reason ?: @""];
         return nil;
     }
-    if (!proxy) return nil;
-    return AILString(proxy, @[@"localizedName", @"localizedShortName", @"itemName"]);
+    if (!proxy) {
+        gAILLastNameDiagnostic = @"applicationProxyForIdentifier: 返回 nil（系统拒绝）";
+        return nil;
+    }
+    NSString *name = AILString(proxy, @[@"localizedName", @"localizedShortName", @"itemName"]);
+    if (!name) {
+        gAILLastNameDiagnostic = @"proxy 已拿到但 localizedName 为空";
+    } else if ([name isEqualToString:bundleID]) {
+        gAILLastNameDiagnostic = @"localizedName 只返回 Bundle ID 本身";
+        return nil;
+    } else {
+        gAILLastNameDiagnostic = nil;
+    }
+    return name;
 }
 
 @end

@@ -92,6 +92,23 @@ struct AppListView: View {
                     .background(Color.orange.opacity(0.12))
                 }
 
+                if store.isFetchingIcons {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在补全名称和图标 \(store.lookupDone)/\(store.lookupTotal)，补好的会直接显示")
+                                .font(.footnote)
+                        }
+                        if store.lookupTotal > 0 {
+                            ProgressView(value: Double(store.lookupDone),
+                                         total: Double(store.lookupTotal))
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(Color.blue.opacity(0.10))
+                }
+
                 List(filtered) { entry in
                     AppRow(entry: entry)
                         .contentShape(Rectangle())
@@ -163,6 +180,11 @@ struct AppListView: View {
                             }
                         } label: {
                             Label("导出全部图标 ZIP", systemImage: "archivebox")
+                        }
+                        Button {
+                            Task { await store.fetchMissingIcons(manual: true) }
+                        } label: {
+                            Label("重新拉取名称和图标", systemImage: "photo.on.rectangle.angled")
                         }
                         Button {
                             Task { await store.refresh() }
@@ -272,23 +294,29 @@ struct AppDetailView: View {
     let entry: AppEntry
     @State private var shareURL: URL?
 
+    /// Always show the store's current copy so a name/icon filled in while
+    /// the sheet is open (or after 重新拉取) updates in place.
+    private var liveEntry: AppEntry {
+        store.entries.first(where: { $0.bundleID == entry.bundleID }) ?? entry
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    let icon = IconService.shared.icon(for: entry)
+                    let icon = IconService.shared.icon(for: liveEntry)
                     Image(uiImage: icon.image)
                         .resizable()
                         .frame(width: 160, height: 160)
                         .clipShape(RoundedRectangle(cornerRadius: 36))
                         .shadow(radius: 8)
-                        .id("\(entry.bundleID)-\(store.iconVersion)")
+                        .id("\(liveEntry.bundleID)-\(store.iconVersion)")
 
                     VStack(spacing: 6) {
-                        Text(entry.name)
+                        Text(liveEntry.name)
                             .font(.title2.bold())
                             .multilineTextAlignment(.center)
-                        Text(entry.bundleID)
+                        Text(liveEntry.bundleID)
                             .font(.body.monospaced())
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -297,7 +325,7 @@ struct AppDetailView: View {
 
                     VStack(spacing: 12) {
                         Button {
-                            store.copyBundleID(entry)
+                            store.copyBundleID(liveEntry)
                         } label: {
                             Label("复制 Bundle ID", systemImage: "doc.on.doc")
                                 .frame(maxWidth: .infinity)
@@ -306,7 +334,7 @@ struct AppDetailView: View {
 
                         HStack(spacing: 12) {
                             Button {
-                                Task { await store.saveIconToPhotos(entry) }
+                                Task { await store.saveIconToPhotos(liveEntry) }
                             } label: {
                                 Label("保存到相册", systemImage: "photo")
                                     .frame(maxWidth: .infinity)
@@ -314,7 +342,7 @@ struct AppDetailView: View {
                             .buttonStyle(.bordered)
 
                             Button {
-                                if let url = store.shareableIconFile(for: entry) {
+                                if let url = store.shareableIconFile(for: liveEntry) {
                                     shareURL = url
                                 } else {
                                     store.showToast("还没有取到真实图标，先联网拉取或导入它的 IPA")
@@ -325,15 +353,25 @@ struct AppDetailView: View {
                             }
                             .buttonStyle(.bordered)
                         }
+
+                        Button {
+                            Task { await store.refetchIcon(for: liveEntry) }
+                        } label: {
+                            Label(store.isFetchingIcons ? "正在补全…" : "重新拉取名称和图标",
+                                  systemImage: "arrow.clockwise")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(store.isFetchingIcons)
                     }
 
                     GroupBox("信息") {
                         VStack(alignment: .leading, spacing: 10) {
-                            infoRow("类别", entry.category.rawValue)
-                            if let version = entry.version {
+                            infoRow("类别", liveEntry.category.rawValue)
+                            if let version = liveEntry.version {
                                 infoRow("版本", version)
                             }
-                            infoRow("识别来源", entry.enumSource)
+                            infoRow("识别来源", liveEntry.enumSource)
                             infoRow("图标来源", icon.source.rawValue)
                             if icon.source == .placeholder {
                                 Text("没取到真实图标：开启联网拉图标可从 App Store 补全；签名安装/下架应用请在列表页导入它的 IPA 提取图标。")
@@ -417,6 +455,39 @@ struct DiagnosticsView: View {
                     .font(.subheadline)
                 }
 
+                Section("联网补全名称/图标") {
+                    LabeledContent("联网拉图标", value: store.lookupConsent ? "已允许" : "未允许")
+                    if store.isFetchingIcons {
+                        LabeledContent("正在补全", value: "\(store.lookupDone)/\(store.lookupTotal)")
+                    }
+                    let diag = store.lookupDiagnostics
+                    if let date = diag.lastDate {
+                        LabeledContent("最近一次拉取",
+                                       value: date.formatted(date: .numeric, time: .standard))
+                        LabeledContent("商店地区", value: diag.regions.joined(separator: " / "))
+                        LabeledContent("请求批数", value: "\(diag.batches) 批")
+                        LabeledContent("补到名称", value: "\(diag.nameSuccess) 个")
+                        LabeledContent("补到图标", value: "\(diag.iconSuccess) 个")
+                        LabeledContent("没查到", value: "\(diag.notFound) 个")
+                        LabeledContent("跳过系统应用", value: "\(diag.skippedSystem) 个")
+                        if let status = diag.lastHTTPStatus {
+                            LabeledContent("lookup HTTP 状态", value: "\(status)")
+                        }
+                        if let error = diag.lastError {
+                            Text(error).font(.footnote).foregroundStyle(.red)
+                        }
+                    } else {
+                        Text("还没运行过联网补全").foregroundStyle(.secondary)
+                    }
+                    LabeledContent("缓存的名称", value: "\(IconService.shared.lookupNames.count) 个")
+                    Button {
+                        Task { await store.fetchMissingIcons(manual: true) }
+                    } label: {
+                        Label("重新拉取名称和图标", systemImage: "photo.on.rectangle.angled")
+                    }
+                    .disabled(store.isFetchingIcons)
+                }
+
                 Section("日志") {
                     Text(store.diagnosticLog.joined(separator: "\n"))
                         .font(.footnote.monospaced())
@@ -452,7 +523,7 @@ struct AboutView: View {
             List {
                 Section("包名与图标") {
                     Text("列出手机里已安装应用的名称、Bundle ID 和图标，点一行复制 Bundle ID，可保存单个图标或批量导出全部图标。")
-                    LabeledContent("版本", value: "1.0")
+                    LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "-")
                     LabeledContent("Bundle ID", value: "com.wgj.appidlist")
                 }
                 Section("安装方式") {
