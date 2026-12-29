@@ -2054,6 +2054,266 @@ AILHotdogCheckResult ail_hotdog_check(NSUInteger *count)
 
 #endif
 
+#pragma mark - LaunchServices store (csstore) parsing
+//
+// Adapted in simplified form from kolbicz/WQFiles WQLaunchServices.m
+// (GPL-3.0): record layout table, string decoding and container claiming
+// follow upstream; plugin/extension records and automatic layout inference
+// are omitted. Only app container -> bundle ID and bundle ID -> name are
+// extracted.
+
+#import <sys/xattr.h>
+
+typedef struct {
+    const char *label;
+    uint32_t bundleSize, bundleID, container, name, displayName, bundlePath;
+} AILLSLayout;
+static const AILLSLayout kAILLSLayouts[] = {
+    { "27.0",  0x250, 0x0c, 0x68, 0x6c, 0x74, 0x00 },
+    { "27.2",  0x25c, 0x0c, 0x6c, 0x70, 0x78, 0x00 },
+    { "27.2b", 0x25c, 0x10, 0x6c, 0x70, 0x78, 0x00 },
+    { "27.3s", 0x260, 0x0c, 0x6c, 0x70, 0x78, 0x00 },
+    { "26",    0x23c, 0x0c, 0x64, 0x68, 0x70, 0x00 },
+    { "26.5",  0x23c, 0x0c, 0x60, 0x64, 0x6c, 0x00 },
+    { "18.5",  0x230, 0x0c, 0x60, 0x6c, 0x6c, 0x00 },
+    { "17.3",  0x228, 0x0c, 0x60, 0x6c, 0x6c, 0x00 },
+};
+static const size_t kAILLSLayoutCount = sizeof(kAILLSLayouts) / sizeof(kAILLSLayouts[0]);
+static const uint32_t kAILLSMaxStringID = 1 << 20;
+static const size_t kAILLSMaxRecordSize = 0x260;
+
+static uint32_t ail_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static NSString *ail_cs_string(const uint8_t *b, size_t n, size_t o)
+{
+    if (o > n || n - o < 8) return nil;
+    uint32_t len = ail_rd32(b + o + 4);
+    if (len == 0 || len >= 0x800 || len >= n - o - 8 || (len % 4 && b[o + 8 + len] != 0)) return nil;
+    if (memchr(b + o + 8, 0, len)) return nil;
+    return [[NSString alloc] initWithBytes:b + o + 8 length:len encoding:NSUTF8StringEncoding];
+}
+
+static BOOL ail_looks_like_bundle_id(NSString *s)
+{
+    static NSCharacterSet *bad;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        bad = [[NSCharacterSet characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_"] invertedSet];
+    });
+    return s.length > 2 && [s containsString:@"."] && ![s hasPrefix:@"."]
+        && [s rangeOfCharacterFromSet:bad].location == NSNotFound;
+}
+
+static NSString *ail_ls_clean_path(NSString *path)
+{
+    if (![path isKindOfClass:NSString.class]) return nil;
+    NSString *p = path;
+    while (p.length > 1 && [p hasSuffix:@"/"]) p = [p substringToIndex:p.length - 1];
+    if ([p hasPrefix:@"/var/"]) p = [@"/private" stringByAppendingString:p];
+    return p;
+}
+
+static BOOL ail_is_app_container_path(NSString *path)
+{
+    static NSString *prefix = @"/private/var/mobile/Containers/Data/Application/";
+    if (![path hasPrefix:prefix] || path.length != prefix.length + 36) return NO;
+    return [[NSUUID alloc] initWithUUIDString:[path substringFromIndex:prefix.length]] != nil;
+}
+
+/// Parse a csstore. On success returns YES and fills container->bundleID and
+/// bundleID->displayName dictionaries for the best-matching known layout.
+static BOOL ail_parse_ls_store(NSData *data, NSDictionary **containersOut, NSDictionary **namesOut)
+{
+    const uint8_t *b = data.bytes;
+    size_t n = data.length;
+    if (n < 4096 || !b || memcmp(b, "bdsl", 4) != 0) {
+        ail_log(@"lsstore: not a LaunchServices store (size %zu)", n);
+        return NO;
+    }
+    NSRange heapRange = [data rangeOfData:[NSData dataWithBytes:"<string>" length:8]
+                                  options:0 range:NSMakeRange(0, n)];
+    size_t heap = heapRange.location == NSNotFound ? 0 : heapRange.location;
+
+    const uint32_t kIDs = kAILLSMaxStringID;
+    uint8_t *need = calloc(kIDs / 8, 1), *inHeap = calloc(kIDs / 8, 1);
+    if (!need || !inHeap) { free(need); free(inHeap); return NO; }
+    NSMutableArray<NSMutableData *> *layoutRecs = [NSMutableArray new];
+    for (size_t l = 0; l < kAILLSLayoutCount; l++) [layoutRecs addObject:[NSMutableData new]];
+
+    for (size_t o = 0; o + 8 + kAILLSMaxRecordSize <= n; o += 4) {
+        uint32_t size = ail_rd32(b + o + 4);
+        const uint8_t *u = b + o + 8;
+        for (size_t l = 0; l < kAILLSLayoutCount; l++) {
+            const AILLSLayout *L = &kAILLSLayouts[l];
+            if (size != L->bundleSize) continue;
+            uint32_t r[5] = { ail_rd32(u + L->bundleID), ail_rd32(u + L->name),
+                              ail_rd32(u + L->displayName), ail_rd32(u + L->container),
+                              ail_rd32(u + L->bundlePath) };
+            if (!r[0] || (r[0] & 3) || (r[0] >> 2) >= kIDs) continue;
+            if (layoutRecs[l].length / (5 * sizeof(uint32_t)) >= 20000) continue;
+            [layoutRecs[l] appendBytes:r length:sizeof(r)];
+            for (int i = 0; i < 5; i++) {
+                if (r[i] && !(r[i] & 3) && (r[i] >> 2) < kIDs)
+                    need[(r[i] >> 2) / 8] |= 1 << ((r[i] >> 2) % 8);
+            }
+        }
+    }
+
+    NSMutableDictionary<NSNumber *, NSString *> *strings = [NSMutableDictionary new];
+    NSMutableDictionary<NSNumber *, id> *pathStrings = [NSMutableDictionary new];
+    NSMutableDictionary<NSNumber *, id> *appPathStrings = [NSMutableDictionary new];
+    for (size_t o = 0; o + 8 <= n; o += 4) {
+        uint32_t sid = ail_rd32(b + o);
+        if (!sid || sid >= kIDs || !(need[sid / 8] & (1 << (sid % 8)))) continue;
+        BOOL here = o >= heap, had = strings[@(sid)] != nil;
+        BOOL keepGeneral = !had || (here && !(inHeap[sid / 8] & (1 << (sid % 8))));
+        uint32_t peekLen = ail_rd32(b + o + 4);
+        BOOL maybePath = peekLen >= 6 && peekLen < 0x400 && b[o + 8] == '/';
+        if (!keepGeneral && !maybePath) continue;
+        NSString *s = ail_cs_string(b, n, o);
+        if (!s) continue;
+        if (maybePath) {
+            NSMutableDictionary *table = [s containsString:@"/mobile/Containers/Data/"] ? pathStrings
+                : ([s hasSuffix:@".app"] || [s hasSuffix:@".app/"]) ? appPathStrings : nil;
+            id previous = table[@(sid)];
+            if (table && !previous) table[@(sid)] = s;
+            else if (table && ![previous isEqual:s]) table[@(sid)] = NSNull.null;
+        }
+        if (!keepGeneral) continue;
+        if (!had && strings.count >= 60000) break;
+        strings[@(sid)] = s;
+        if (here) inHeap[sid / 8] |= 1 << (sid % 8);
+    }
+    free(need);
+    free(inHeap);
+
+    NSDictionary *bestContainers = nil, *bestNames = nil;
+    const char *bestLabel = "none";
+    for (size_t l = 0; l < kAILLSLayoutCount; l++) {
+        NSMutableDictionary<NSString *, id> *containers = [NSMutableDictionary new];
+        NSMutableDictionary<NSString *, NSString *> *names = [NSMutableDictionary new];
+        NSData *recs = layoutRecs[l];
+        const uint32_t *r = recs.bytes;
+        for (NSUInteger i = 0; i < recs.length / sizeof(uint32_t); i += 5) {
+            NSString *bid = strings[@(r[i] >> 2)];
+            if (!ail_looks_like_bundle_id(bid)) continue;
+            NSString *container = nil;
+            if (r[i + 3] && !(r[i + 3] & 3)) {
+                id p = pathStrings[@(r[i + 3] >> 2)];
+                if (p != NSNull.null) container = p ?: strings[@(r[i + 3] >> 2)];
+            }
+            NSString *clean = ail_ls_clean_path(container);
+            BOOL appRecord = clean && ail_is_app_container_path(clean);
+            if (!appRecord && r[i + 4] && !(r[i + 4] & 3)) {
+                id appPath = appPathStrings[@(r[i + 4] >> 2)];
+                if ([appPath isKindOfClass:NSString.class]) appRecord = YES;
+            }
+            if (appRecord && clean && ail_is_app_container_path(clean)) {
+                id known = containers[clean];
+                if (!known) containers[clean] = bid;
+                else if (![known isEqual:bid]) containers[clean] = NSNull.null;
+            }
+            if (appRecord && !names[bid]) {
+                NSString *display = (r[i + 2] & 3) ? nil : strings[@(r[i + 2] >> 2)];
+                NSString *name = (r[i + 1] & 3) ? nil : strings[@(r[i + 1] >> 2)];
+                NSString *chosen = display.length ? display : name;
+                if (chosen.length && ![chosen hasPrefix:@"/"] && ![chosen containsString:@".app/"])
+                    names[bid] = chosen;
+            }
+        }
+        for (NSString *path in containers.allKeys)
+            if (containers[path] == NSNull.null) [containers removeObjectForKey:path];
+        if (!bestContainers || containers.count > bestContainers.count ||
+            (containers.count == bestContainers.count && names.count > bestNames.count)) {
+            bestContainers = containers;
+            bestNames = names;
+            bestLabel = kAILLSLayouts[l].label;
+        }
+    }
+    ail_log(@"lsstore: layout %s mapped %lu containers, %lu names",
+            bestLabel, (unsigned long)bestContainers.count, (unsigned long)bestNames.count);
+    if (bestContainers.count < 5) return NO;
+    if (containersOut) *containersOut = bestContainers;
+    if (namesOut) *namesOut = bestNames;
+    return YES;
+}
+
+/// Find and read the newest LaunchServices csstore under InternalDaemon.
+/// Only the store file is read; no app data contents are touched.
+static NSData *ail_read_ls_store(void)
+{
+    NSString *root = @"/private/var/mobile/Containers/Data/InternalDaemon";
+    NSArray<NSString *> *daemons = ail_hotdog_list_dir(root);
+    if (!daemons) {
+        ail_log(@"lsstore: cannot list InternalDaemon containers");
+        return nil;
+    }
+    NSString *bestPath = nil;
+    NSDate *bestDate = nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *daemon in daemons) {
+        NSString *caches = [daemon stringByAppendingPathComponent:@"Library/Caches"];
+        NSArray<NSString *> *files = ail_hotdog_list_dir(caches);
+        for (NSString *file in files) {
+            NSString *name = file.lastPathComponent;
+            if (![name hasPrefix:@"com.apple.LaunchServices-"] || ![name hasSuffix:@".csstore"]) continue;
+            NSDictionary *attrs = [fm attributesOfItemAtPath:file error:nil];
+            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+            if (size < 4096 || size > 64 * 1024 * 1024) continue;
+            NSDate *modified = attrs[NSFileModificationDate];
+            if (!bestPath || [modified compare:bestDate] == NSOrderedDescending) {
+                bestPath = file;
+                bestDate = modified;
+            }
+        }
+    }
+    if (!bestPath) {
+        ail_log(@"lsstore: no csstore found under InternalDaemon (%lu containers)", (unsigned long)daemons.count);
+        return nil;
+    }
+    ail_log(@"lsstore: using %@", bestPath.lastPathComponent);
+    // Stable read: stat before and after must agree.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        NSDictionary *before = [fm attributesOfItemAtPath:bestPath error:nil];
+        NSData *data = [NSData dataWithContentsOfFile:bestPath];
+        NSDictionary *after = [fm attributesOfItemAtPath:bestPath error:nil];
+        if (data && [before[NSFileSize] isEqual:after[NSFileSize]] &&
+            [before[NSFileModificationDate] isEqual:after[NSFileModificationDate]]) {
+            return data;
+        }
+    }
+    ail_log(@"lsstore: store kept changing while reading");
+    return nil;
+}
+
+/// Bundle ID from container xattrs (identifier, or identity on iOS 27.2+).
+static NSString *ail_bundle_id_from_xattr(NSString *containerPath)
+{
+    const char *path = containerPath.fileSystemRepresentation;
+    char buffer[1024];
+    ssize_t len = getxattr(path, "com.apple.containermanager.identifier", buffer, sizeof(buffer) - 1, 0, 0);
+    if (len > 0) {
+        buffer[len] = 0;
+        NSString *value = [NSString stringWithUTF8String:buffer];
+        if (ail_looks_like_bundle_id(value)) return value;
+    }
+    len = getxattr(path, "com.apple.containermanager.identity", buffer, sizeof(buffer) - 1, 0, 0);
+    if (len > 0) {
+        buffer[len] = 0;
+        NSString *text = [NSString stringWithUTF8String:buffer];
+        for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            NSString *trimmed = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if ([trimmed hasPrefix:@"identifier:"]) {
+                NSString *value = [[trimmed substringFromIndex:@"identifier:".length]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                if (ail_looks_like_bundle_id(value)) return value;
+            }
+        }
+    }
+    return nil;
+}
+
 #pragma mark - App enumeration (metadata only)
 
 @implementation HotdogCore
@@ -2088,42 +2348,63 @@ AILHotdogCheckResult ail_hotdog_check(NSUInteger *count)
     [log addObject:[NSString stringWithFormat:@"应用数据容器共 %lu 个，正在读取标识（只读元数据，不读应用数据）",
                     (unsigned long)children.count]];
 
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSUInteger noMetadata = 0;
+    // LaunchServices database: container -> bundle ID and bundle ID -> name.
+    // Intersected with containers that actually exist on disk below, so
+    // records of uninstalled apps are dropped.
+    NSDictionary *lsContainers = nil, *lsNames = nil;
+    NSData *storeData = ail_read_ls_store();
+    if (storeData) {
+        ail_parse_ls_store(storeData, &lsContainers, &lsNames);
+    }
+    [log addObject:[NSString stringWithFormat:@"LaunchServices 数据库映射 %lu 个容器、%lu 个名称",
+                    (unsigned long)lsContainers.count, (unsigned long)lsNames.count]];
+
+    NSUInteger noMetadata = 0, fromStore = 0, fromXattr = 0, fromPlist = 0;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSString *child in children) {
         @autoreleasepool {
-            // The container's own metadata plist names its bundle ID.
-            // Only this identifier is read; app data contents are not touched.
-            NSString *metaPath = [child stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
-            NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
-            NSString *bundleID = meta[@"MCMMetadataIdentifier"];
-            if (![bundleID isKindOfClass:NSString.class] || !bundleID.length) {
-                // Some containers need their own grant before the plist opens.
-                int64_t childHandle = ail_hotdog_token(child);
-                if (childHandle >= 0) {
-                    meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
-                    bundleID = meta[@"MCMMetadataIdentifier"];
-                    ail_hd_release(childHandle);
+            // Only identifiers are read; app data contents are not touched.
+            NSString *bundleID = lsContainers[child];
+            if (bundleID) fromStore++;
+            if (!bundleID) {
+                bundleID = ail_bundle_id_from_xattr(child);
+                if (bundleID) fromXattr++;
+            }
+            if (!bundleID) {
+                NSString *metaPath = [child stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+                NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+                bundleID = meta[@"MCMMetadataIdentifier"];
+                if (![bundleID isKindOfClass:NSString.class] || !bundleID.length) {
+                    int64_t childHandle = ail_hotdog_token(child);
+                    if (childHandle >= 0) {
+                        bundleID = ail_bundle_id_from_xattr(child);
+                        if (!bundleID) {
+                            meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+                            bundleID = meta[@"MCMMetadataIdentifier"];
+                        }
+                        ail_hd_release(childHandle);
+                    }
                 }
+                if ([bundleID isKindOfClass:NSString.class] && bundleID.length) fromPlist++;
             }
             if (![bundleID isKindOfClass:NSString.class] || !bundleID.length) {
                 noMetadata++;
                 continue;
             }
-            // Skip app extensions / daemons that share the container tree:
-            // real apps' identifiers rarely contain these markers, and the
-            // LaunchServices route (when it works) is authoritative anyway.
+            if ([seen containsObject:bundleID]) continue;
+            [seen addObject:bundleID];
             NSMutableDictionary *entry = [NSMutableDictionary dictionary];
             entry[@"bundleID"] = bundleID;
-            entry[@"name"] = bundleID;
+            entry[@"name"] = lsNames[bundleID] ?: bundleID;
             entry[@"category"] = [bundleID hasPrefix:@"com.apple."] ? @"system" : @"user";
             [results addObject:entry];
-            (void)fm;
         }
     }
     ail_hd_release(handle);
-    [log addObject:[NSString stringWithFormat:@"从容器元数据识别 %lu 个 Bundle ID，%lu 个容器无标识",
-                    (unsigned long)results.count, (unsigned long)noMetadata]];
+    [log addObject:[NSString stringWithFormat:@"识别 %lu 个应用（数据库 %lu、xattr %lu、元数据 %lu），%lu 个容器无标识",
+                    (unsigned long)results.count, (unsigned long)fromStore,
+                    (unsigned long)fromXattr, (unsigned long)fromPlist,
+                    (unsigned long)noMetadata]];
 #else
     [log addObject:@"模拟器不支持 hotd0g 枚举"];
 #endif
