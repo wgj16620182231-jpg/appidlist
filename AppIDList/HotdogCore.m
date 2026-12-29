@@ -2243,6 +2243,20 @@ static BOOL ail_parse_ls_store(NSData *data, NSDictionary **containersOut, NSDic
 /// Only the store file is read; no app data contents are touched.
 static NSData *ail_read_ls_store(void)
 {
+    // Remembered location first: rescanning every daemon container on each
+    // refresh is slow and hammers the Shortcuts service with grants.
+    NSString *cached = [NSUserDefaults.standardUserDefaults stringForKey:@"AILLSStorePath"];
+    if (cached.length) {
+        int64_t handle = ail_hotdog_token(cached.stringByDeletingLastPathComponent);
+        if (handle >= 0) {
+            NSData *data = [NSData dataWithContentsOfFile:cached];
+            ail_hd_release(handle);
+            if (data.length > 4096 && memcmp(data.bytes, "bdsl", 4) == 0) {
+                ail_log(@"lsstore: using remembered %@", cached.lastPathComponent);
+                return data;
+            }
+        }
+    }
     NSString *root = @"/private/var/mobile/Containers/Data/InternalDaemon";
     NSArray<NSString *> *daemons = ail_hotdog_list_dir(root);
     if (!daemons) {
@@ -2273,6 +2287,7 @@ static NSData *ail_read_ls_store(void)
         return nil;
     }
     ail_log(@"lsstore: using %@", bestPath.lastPathComponent);
+    [NSUserDefaults.standardUserDefaults setObject:bestPath forKey:@"AILLSStorePath"];
     // Stable read: stat before and after must agree.
     for (int attempt = 0; attempt < 3; attempt++) {
         NSDictionary *before = [fm attributesOfItemAtPath:bestPath error:nil];
