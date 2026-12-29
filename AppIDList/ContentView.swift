@@ -39,12 +39,13 @@ struct ContentView: View {
 struct AppListView: View {
     @EnvironmentObject var store: AppStore
     @State private var searchText = ""
-    @State private var filter: AppFilter = .all
+    @State private var filter: AppFilter = .user
     @State private var selected: AppEntry?
     @State private var showingImporter = false
     @State private var exportURL: URL?
     @State private var showingConsent = false
     @State private var exporting = false
+    @AppStorage("showSystemServices") private var showSystemServices = false
 
     private var filtered: [AppEntry] {
         store.entries.filter { entry in
@@ -52,10 +53,18 @@ struct AppListView: View {
             switch filter {
             case .all: matchesFilter = true
             case .user: matchesFilter = entry.category == .user || entry.category == .unknown
+                || entry.category == .manual
             case .system: matchesFilter = entry.category == .system
             case .manual: matchesFilter = entry.category == .manual
             }
             guard matchesFilter else { return false }
+            // Hide system internal services (com.apple.* with no real name,
+            // e.g. BrowserKitViewService) unless the user opts in. Data is
+            // untouched: batch export still exports everything.
+            if !showSystemServices, entry.bundleID.hasPrefix("com.apple."),
+               AppStore.isPoorName(entry) {
+                return false
+            }
             guard !searchText.isEmpty else { return true }
             return entry.name.localizedCaseInsensitiveContains(searchText)
                 || entry.bundleID.localizedCaseInsensitiveContains(searchText)
@@ -517,6 +526,7 @@ struct DiagnosticsView: View {
 
 struct AboutView: View {
     @EnvironmentObject var store: AppStore
+    @AppStorage("showSystemServices") private var showSystemServicesAbout = false
 
     var body: some View {
         NavigationStack {
@@ -540,6 +550,12 @@ struct AboutView: View {
                             }
                         }
                     Text("开启后会把 Bundle ID 发送给 Apple 的 App Store 查询接口拉取高清图标，只发送 Bundle ID 和商店地区。关闭后只用本机图标和导入的图标。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("列表显示") {
+                    Toggle("显示系统内部服务", isOn: $showSystemServicesAbout)
+                    Text("默认隐藏没有真实名称的系统内部服务（如 BrowserKitViewService），只影响列表显示，批量导出仍包含全部应用。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

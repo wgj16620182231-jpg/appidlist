@@ -46,7 +46,11 @@ final class AppStore: ObservableObject {
         "com.apple.MobileAddressBook": "通讯录", "com.apple.facetime": "FaceTime 通话",
         "com.apple.TestFlight": "TestFlight", "com.apple.Translate": "翻译",
         "com.apple.freeform": "无边记", "com.apple.journal": "手记",
-        "com.apple.games": "游戏", "com.apple.Passwords": "密码"
+        "com.apple.games": "游戏", "com.apple.Passwords": "密码",
+        "com.apple.Bridge": "Watch", "com.apple.stocks": "股市",
+        "com.apple.measure": "测距仪", "com.apple.Magnifier": "放大器",
+        "com.apple.tips": "提示", "com.apple.Home": "家庭",
+        "com.apple.MobileStore": "iTunes Store"
     ]
     private let manualKey = "manualEntries.v1"
 
@@ -180,9 +184,8 @@ final class AppStore: ObservableObject {
             log.append("应用缓存的 App Store 名称 \(cachedApplied) 个")
         }
 
-        entries = found.values.sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
+        entries = Array(found.values)
+        sortEntries()
         // Force rows to re-read icons from disk cache: v1.0 could download
         // hundreds of icons yet keep showing placeholders because its only
         // refresh happened after the whole serial run finished.
@@ -211,7 +214,8 @@ final class AppStore: ObservableObject {
         default: category = bundleID.hasPrefix("com.apple.") ? .system : .unknown
         }
         var name = dict["name"] ?? bundleID
-        if name == bundleID, let known = Self.knownAppleNames[bundleID] {
+        let tail = bundleID.split(separator: ".").last.map(String.init)
+        if name == bundleID || name == tail, let known = Self.knownAppleNames[bundleID] {
             name = known
         }
         return AppEntry(name: name, bundleID: bundleID,
@@ -219,6 +223,16 @@ final class AppStore: ObservableObject {
     }
 
     // MARK: - Icons
+
+    /// Real names first (localized order), bundle-ID-only names last, so
+    /// system internal services don't crowd out recognizable apps.
+    func sortEntries() {
+        entries.sort {
+            let poor0 = Self.isPoorName($0), poor1 = Self.isPoorName($1)
+            if poor0 != poor1 { return !poor0 }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
 
     /// A name that carries no information: the bundle ID itself or its tail.
     static func isPoorName(_ entry: AppEntry) -> Bool {
@@ -285,7 +299,7 @@ final class AppStore: ObservableObject {
             }
         }
 
-        entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        sortEntries()
         iconVersion += 1
         let notFound = missing.count - Set(result.names.keys).union(result.icons).count
         diagnosticLog.append("[联网补全] 名称 \(result.names.count) 个、图标 \(result.icons.count) 个、"
@@ -374,7 +388,7 @@ final class AppStore: ObservableObject {
                 }
             } else {
                 entries.append(result.entry)
-                entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                sortEntries()
             }
             iconVersion += 1
             showToast(result.message)

@@ -242,8 +242,12 @@ final class IconService {
                 let result = await lookupBatch(batch, region: region)
                 // Apply names immediately, before any artwork downloads.
                 for (id, name) in result.names {
-                    lookupNames[id] = name
-                    allNames[id] = name
+                    // First region that finds a name wins (CN name must not
+                    // be overwritten by a later US round retrying the icon).
+                    if allNames[id] == nil {
+                        lookupNames[id] = name
+                        allNames[id] = name
+                    }
                     resolved.insert(id)
                 }
                 if !result.names.isEmpty { persistNames() }
