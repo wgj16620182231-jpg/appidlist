@@ -1,0 +1,36 @@
+workflows:
+  appidlist-ipa:
+    name: AppIDList IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate project
+        script: xcodegen generate
+      - name: Build unsigned
+        script: |
+          xcodebuild \
+            -project AppIDList.xcodeproj \
+            -scheme AppIDList \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package IPA
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/AppIDList.app Payload/
+          zip -r AppIDList-unsigned-v1.1.ipa Payload
+          ls -lh AppIDList-unsigned-v1.1.ipa
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/AppIDList.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' Payload/AppIDList.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/AppIDList.app/Info.plist
+          file Payload/AppIDList.app/AppIDList
+    artifacts:
+      - AppIDList-unsigned-v1.1.ipa
